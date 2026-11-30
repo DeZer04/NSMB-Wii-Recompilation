@@ -1389,7 +1389,8 @@ static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX
         vtxfmt = g_hleGxState.currentVtxFmt;
     }
     for (int attr = 0; attr < 26; ++attr) {
-        const GXAttrType type = g_hleGxState.vtxDesc[attr]; if (type != GX_INDEX8 && type != GX_INDEX16) continue;
+        // Use what the scan saw: vtxDesc is the descriptor at the end of the list, and a list that
+        // changes it part way may index an attribute only in its earlier draws.
         if (!sawIdx[attr]) continue;
         const auto& arr = g_hleGxState.vtxArray[attr];
         if (arr.base == 0 || arr.stride == 0) { ok = false; continue; }
