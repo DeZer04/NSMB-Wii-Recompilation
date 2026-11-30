@@ -63,6 +63,8 @@ TextureWithSampler g_depthBuffer;
 static wgpu::BindGroupLayout g_CopyBindGroupLayout;
 wgpu::RenderPipeline g_CopyPipeline;
 wgpu::BindGroup g_CopyBindGroup;
+// GXCopyDisp sets the override while the frame worker's begin_frame() may be clearing it.
+static std::mutex g_presentSourceOverrideMutex;
 static bool g_presentSourceOverrideActive = false;
 static wgpu::BindGroup g_presentSourceOverrideBindGroup;
 static wgpu::Texture g_presentSourceOverrideTexture;
@@ -424,13 +426,16 @@ const TextureWithSampler& present_source() noexcept {
 }
 
 PresentSource current_present_source() noexcept {
-  if (g_presentSourceOverrideActive && g_presentSourceOverrideBindGroup != nullptr) {
-    return {
-        .bindGroup = g_presentSourceOverrideBindGroup,
-        .texture = g_presentSourceOverrideTexture,
-        .size = g_presentSourceOverrideSize,
-        .format = g_presentSourceOverrideFormat,
-    };
+  {
+    std::lock_guard lock(g_presentSourceOverrideMutex);
+    if (g_presentSourceOverrideActive && g_presentSourceOverrideBindGroup != nullptr) {
+      return {
+          .bindGroup = g_presentSourceOverrideBindGroup,
+          .texture = g_presentSourceOverrideTexture,
+          .size = g_presentSourceOverrideSize,
+          .format = g_presentSourceOverrideFormat,
+      };
+    }
   }
 
   return {
@@ -443,19 +448,30 @@ PresentSource current_present_source() noexcept {
 
 void set_present_source_override(wgpu::BindGroup bindGroup, wgpu::Texture texture, wgpu::Extent3D size,
                                  wgpu::TextureFormat format) noexcept {
-  g_presentSourceOverrideBindGroup = std::move(bindGroup);
-  g_presentSourceOverrideTexture = std::move(texture);
-  g_presentSourceOverrideSize = size;
-  g_presentSourceOverrideFormat = format;
-  g_presentSourceOverrideActive = true;
+  // The replaced handles are released after unlocking.
+  wgpu::BindGroup oldBindGroup;
+  wgpu::Texture oldTexture;
+  {
+    std::lock_guard lock(g_presentSourceOverrideMutex);
+    oldBindGroup = std::exchange(g_presentSourceOverrideBindGroup, std::move(bindGroup));
+    oldTexture = std::exchange(g_presentSourceOverrideTexture, std::move(texture));
+    g_presentSourceOverrideSize = size;
+    g_presentSourceOverrideFormat = format;
+    g_presentSourceOverrideActive = true;
+  }
 }
 
 void clear_present_source_override() noexcept {
-  g_presentSourceOverrideActive = false;
-  g_presentSourceOverrideBindGroup = {};
-  g_presentSourceOverrideTexture = {};
-  g_presentSourceOverrideSize = {};
-  g_presentSourceOverrideFormat = wgpu::TextureFormat::Undefined;
+  wgpu::BindGroup oldBindGroup;
+  wgpu::Texture oldTexture;
+  {
+    std::lock_guard lock(g_presentSourceOverrideMutex);
+    g_presentSourceOverrideActive = false;
+    oldBindGroup = std::exchange(g_presentSourceOverrideBindGroup, {});
+    oldTexture = std::exchange(g_presentSourceOverrideTexture, {});
+    g_presentSourceOverrideSize = {};
+    g_presentSourceOverrideFormat = wgpu::TextureFormat::Undefined;
+  }
 }
 
 Viewport calculate_present_viewport_for_aspect(uint32_t surface_width, uint32_t surface_height,
