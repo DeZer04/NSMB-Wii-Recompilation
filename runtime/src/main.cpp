@@ -1221,6 +1221,53 @@ void ReportUnhandledSignalFault(int sig, void* faultAddress) {
     std::cerr.flush();
 }
 
+#if defined(__ANDROID__)
+// On Android, crashes go back to the previous handler (debuggerd) after our report, so the
+// system still writes a tombstone and records a native crash.
+struct sigaction g_previousSegv {};
+struct sigaction g_previousBus {};
+struct sigaction g_previousAbrt {};
+std::atomic<bool> g_previousHandlersSaved{false};
+volatile sig_atomic_t g_crashSignal = 0;
+
+const struct sigaction* PreviousHandler(int sig) {
+    return sig == SIGSEGV ? &g_previousSegv : sig == SIGBUS ? &g_previousBus : &g_previousAbrt;
+}
+
+void RestorePreviousHandler(int sig) {
+    if (g_previousHandlersSaved.load(std::memory_order_acquire)) {
+        sigaction(sig, PreviousHandler(sig), nullptr);
+    } else {
+        signal(sig, SIG_DFL);
+    }
+}
+
+// Called last in our handler. A fault re-runs the faulting instruction once we return; a sent
+// signal (raise, abort) is raised again and delivered when we return.
+void ChainToPreviousHandler(int sig, const siginfo_t* info) {
+    RestorePreviousHandler(sig);
+    if (sig == SIGABRT || info == nullptr || info->si_code <= 0) {
+        raise(sig);
+    }
+}
+
+// The report can hang on a lock the crashed code holds; hand the crash on after 10 s.
+void CrashReportTimedOut(int) {
+    const int sig = g_crashSignal != 0 ? g_crashSignal : SIGABRT;
+    RestorePreviousHandler(sig);
+    raise(sig);
+}
+
+void ArmCrashReportTimeout(int sig) {
+    g_crashSignal = sig;
+    struct sigaction timeout {};
+    timeout.sa_handler = CrashReportTimedOut;
+    sigemptyset(&timeout.sa_mask);
+    sigaction(SIGALRM, &timeout, nullptr);
+    alarm(10);
+}
+#endif
+
 void PosixMemoryFaultHandler(int sig, siginfo_t* info, void* ucontextVoid) {
     void* faultAddress = info != nullptr ? info->si_addr : nullptr;
     bool isWrite = false;
@@ -1262,9 +1309,17 @@ void PosixMemoryFaultHandler(int sig, siginfo_t* info, void* ucontextVoid) {
     // Guard against re-entrancy: if we crash while reporting, don't recurse.
     static std::atomic_flag s_inCrashHandler = ATOMIC_FLAG_INIT;
     if (s_inCrashHandler.test_and_set()) {
+#if defined(__ANDROID__)
+        ChainToPreviousHandler(sig, info);
+        return;
+#else
         std::_Exit(EXIT_FAILURE);
+#endif
     }
 
+#if defined(__ANDROID__)
+    ArmCrashReportTimeout(sig);
+#endif
     ReportUnhandledSignalFault(sig, faultAddress);
     std::ostringstream popupDetails;
     popupDetails << "A native signal (" << sig << ") occurred";
@@ -1286,7 +1341,12 @@ void PosixMemoryFaultHandler(int sig, siginfo_t* info, void* ucontextVoid) {
     std::cout.flush();
     std::fflush(stdout);
     std::fflush(stderr);
+#if defined(__ANDROID__)
+    alarm(0);
+    ChainToPreviousHandler(sig, info);
+#else
     std::_Exit(EXIT_FAILURE);
+#endif
 }
 
 void InstallPosixMemoryFaultHandler() {
@@ -1294,19 +1354,33 @@ void InstallPosixMemoryFaultHandler() {
     action.sa_sigaction = PosixMemoryFaultHandler;
     action.sa_flags = SA_SIGINFO;
     sigemptyset(&action.sa_mask);
+#if defined(__ANDROID__)
+    sigaction(SIGSEGV, &action, &g_previousSegv);
+    sigaction(SIGBUS, &action, &g_previousBus);
+    g_previousHandlersSaved.store(true, std::memory_order_release);
+#else
     sigaction(SIGSEGV, &action, nullptr);
     // A touch beyond a memfd-backed mapping's ftruncate()'d size raises SIGBUS rather than
     // SIGSEGV on Linux; region sizing should make this unreachable, but routing it to the same
     // handler costs nothing and avoids a silent gap if it ever isn't.
     sigaction(SIGBUS, &action, nullptr);
+#endif
 }
 #endif
 
 void AbortSignalHandler(int signum) {
     // Guard against re-entrancy if multiple aborts are raised in quick succession
     if (g_abortSignalHandled.test_and_set()) {
+#if defined(__ANDROID__)
+        ChainToPreviousHandler(SIGABRT, nullptr);
+        return;
+#else
         std::_Exit(EXIT_FAILURE);
+#endif
     }
+#if defined(__ANDROID__)
+    ArmCrashReportTimeout(SIGABRT);
+#endif
 
     // abort() bypasses atexit, so the guest-memory fault summary has to be
     // emitted here too. It is idempotent, so a later AtExitHandler is a no-op.
@@ -1321,14 +1395,25 @@ void AbortSignalHandler(int signum) {
     if (g_fatalErrorReported.load(std::memory_order_acquire)) {
         std::fflush(stderr);
         std::fflush(stdout);
+#if defined(__ANDROID__)
+        alarm(0);
+        ChainToPreviousHandler(SIGABRT, nullptr);
+        return;
+#else
         std::_Exit(EXIT_FAILURE);
+#endif
     }
 
     WriteFatalLogImpl("sigabrt");
 
     std::fflush(stderr);
     std::fflush(stdout);
+#if defined(__ANDROID__)
+    alarm(0);
+    ChainToPreviousHandler(SIGABRT, nullptr);
+#else
     std::_Exit(EXIT_FAILURE);
+#endif
 }
 
 } // namespace
@@ -1420,7 +1505,17 @@ int RuntimeMain(int argc, char** argv) {
     InstallPosixMemoryFaultHandler();
 #endif
     InitializeProcessTranscript(argc, argv);
+#if defined(__ANDROID__)
+    {
+        // sigaction keeps the previous handler for ChainToPreviousHandler.
+        struct sigaction abortAction {};
+        abortAction.sa_handler = AbortSignalHandler;
+        sigemptyset(&abortAction.sa_mask);
+        sigaction(SIGABRT, &abortAction, &g_previousAbrt);
+    }
+#else
     std::signal(SIGABRT, AbortSignalHandler);
+#endif
     // Install exit/terminate handlers to ensure we get crash info
     std::atexit(AtExitHandler);
     std::set_terminate(TerminateHandler);
